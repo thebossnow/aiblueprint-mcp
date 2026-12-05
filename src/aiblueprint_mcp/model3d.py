@@ -491,6 +491,26 @@ def _is_passage(text: str) -> bool:
     return bool(re.search(r"\bPASSAGES?\b", text or "", re.IGNORECASE))
 
 
+_NUMBERED_BLOCK = re.compile(r"\s*(DOOR|WINDOW)S?[-_ ]?\d", re.IGNORECASE)
+
+
+def _kind_from_block_name(name: str) -> str | None:
+    """Kind from a block name: a whole word, or DOOR/WINDOW plus a number.
+
+    DOOR36 and WINDOW_3050 count; OUTDOOR36 does not (the word must start
+    the name), and reference names (PER A-401) are ignored.
+    """
+    kind = _kind_from_text(name)
+    if kind:
+        return kind
+    if _REF_NOTE.search(name or ""):
+        return None
+    m = _NUMBERED_BLOCK.match(name or "")
+    if m:
+        return "window" if m.group(1).upper() == "WINDOW" else "door"
+    return None
+
+
 def _insert_kind(
     name: str,
     layer: str,
@@ -500,28 +520,35 @@ def _insert_kind(
     """Kind for an INSERT, or None when it is not an opening.
 
     The block name is classified first and on its own, so an attribute such
-    as NOTE="SEE WINDOW SCHEDULE" cannot cancel a WINDOW block. On the
-    OPENING layer a block with no clear name defaults to a door with a
-    panel (D36, DOOR36), because that layer is a generic mark layer. Only a
-    name or attribute that says opening, or PASSAGE on the OPENING layer,
-    makes a doorless opening. Off the opening layers, attributes can still
+    as NOTE="SEE WINDOW SCHEDULE" cannot cancel a WINDOW block. On an
+    opening layer, a DOOR or WINDOW layer name decides next, then notes. On
+    the generic OPENING layer a block with no clear name defaults to a door
+    with a panel (D36), because that layer is a generic mark layer. Only a
+    name or note that says opening, or PASSAGE on the OPENING layer, makes
+    a doorless opening. Off the opening layers, attributes can still
     classify a block, but never on a wall layer.
     """
     on_opening_layer = _is_opening_layer(layer, opts)
-    kind = _kind_from_text(name)
+    kind = _kind_from_block_name(name)
     if kind is None and on_opening_layer and _is_passage(name):
         kind = "opening"
     if kind:
         return kind
     values = [v for v in attribs.values() if v]
     if on_opening_layer:
+        # A DOOR or WINDOW layer decides the kind before any note, so a
+        # window block on A-WINDOW with a "ROUGH OPENING 3050" note stays
+        # a window.
+        layer_kind = _kind_from_layer(layer)
+        if layer_kind:
+            return layer_kind
         for v in values:
             kind = _kind_from_text(v)
             if kind:
                 return kind
         if any(_is_passage(v) for v in values):
             return "opening"
-        return _kind_from_layer(layer) or "door"
+        return "door"
     if _is_wall_layer(layer, opts):
         return None
     for v in [layer, *values]:

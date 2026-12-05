@@ -766,3 +766,32 @@ async def test_wall_layer_block_with_door_attribute_is_not_an_opening(backend, w
     assert [o["name"] for o in blocks] == ["TAG2"]
     assert blocks[0]["kind"] == "door"
 
+
+@pytest.mark.asyncio
+async def test_window_layer_beats_rough_opening_note(backend, workspace):
+    """A block on A-WINDOW with a ROUGH OPENING note is still a window."""
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(
+        backend, "WIN1", 5, 12, "A-WINDOW", attributes={"NOTE": "ROUGH OPENING 3050"},
+    )
+    ir, blocks = await _block_openings(backend, "rough_opening.gltf")
+    assert len(blocks) == 1
+    assert blocks[0]["kind"] == "window"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "glass" in kinds
+
+
+@pytest.mark.asyncio
+async def test_door36_block_on_layer_zero_is_a_door(backend, workspace):
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(backend, "DOOR36", 5, 0, "0")
+    # A name that only ends in DOOR36 is not a door.
+    await _block_on_layer(backend, "OUTDOOR36", 0, 6, "0")
+    ir, blocks = await _block_openings(backend, "door36_layer0.gltf")
+    assert [o["name"] for o in blocks] == ["DOOR36"]
+    assert blocks[0]["kind"] == "door"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "door_leaf" in kinds
+
