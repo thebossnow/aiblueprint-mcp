@@ -487,22 +487,47 @@ def _kind_from_layer(layer: str) -> str | None:
     return None
 
 
-def _kind_from_block(name: str, attribs: dict[str, str]) -> str | None:
-    """Kind from a block name and attributes, never from the INSERT layer.
+def _is_passage(text: str) -> bool:
+    return bool(re.search(r"\bPASSAGES?\b", text or "", re.IGNORECASE))
 
-    The OPENING layer is a generic mark layer, so a door block named D36
-    (or any door-like name) on that layer must still default to a door
-    with a panel. Only a name or attribute that clearly says opening or
-    passage becomes a doorless opening.
+
+def _insert_kind(
+    name: str,
+    layer: str,
+    attribs: dict[str, str],
+    opts: To3dOptions,
+) -> str | None:
+    """Kind for an INSERT, or None when it is not an opening.
+
+    The block name is classified first and on its own, so an attribute such
+    as NOTE="SEE WINDOW SCHEDULE" cannot cancel a WINDOW block. On the
+    OPENING layer a block with no clear name defaults to a door with a
+    panel (D36, DOOR36), because that layer is a generic mark layer. Only a
+    name or attribute that says opening, or PASSAGE on the OPENING layer,
+    makes a doorless opening. Off the opening layers, attributes can still
+    classify a block, but never on a wall layer.
     """
-    blob = f"{name} {' '.join(attribs.values())}".strip()
-    kind = _kind_from_text(blob)
+    on_opening_layer = _is_opening_layer(layer, opts)
+    kind = _kind_from_text(name)
+    if kind is None and on_opening_layer and _is_passage(name):
+        kind = "opening"
     if kind:
         return kind
-    if _REF_NOTE.search(blob):
+    values = [v for v in attribs.values() if v]
+    if on_opening_layer:
+        for v in values:
+            kind = _kind_from_text(v)
+            if kind:
+                return kind
+        if any(_is_passage(v) for v in values):
+            return "opening"
+        return _kind_from_layer(layer) or "door"
+    if _is_wall_layer(layer, opts):
         return None
-    if re.search(r"\bPASSAGES?\b", blob, re.IGNORECASE):
-        return "opening"
+    for v in [layer, *values]:
+        kind = _kind_from_text(v)
+        if kind:
+            return kind
     return None
 
 
@@ -841,13 +866,7 @@ def _infer_inserts(msp, model: Model3d, opts: To3dOptions) -> None:
         layer = e.dxf.get("layer", "0")
         name = str(e.dxf.get("name", "") or "")
         attribs = _insert_attribs(e)
-        kind = None
-        block_kind = _kind_from_block(name, attribs)
-        if _is_opening_layer(layer, opts) or block_kind:
-            # Use the layer only for WINDOW/DOOR, never for the generic
-            # OPENING layer (that would turn a D36 door block into a
-            # doorless passage).
-            kind = block_kind or _kind_from_layer(layer) or "door"
+        kind = _insert_kind(name, layer, attribs, opts)
         if not kind:
             continue
         insert = (float(e.dxf.insert[0]), float(e.dxf.insert[1]))
