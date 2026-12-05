@@ -653,3 +653,145 @@ async def test_schedule_and_reference_notes_do_not_cut_openings(backend, workspa
     ir = _load_ir(r.payload["ir_path"])
     assert ir["openings"] == []
 
+
+def _set_insert_layer(backend, name: str, layer: str) -> None:
+    if layer not in backend._doc.layers:
+        backend._doc.layers.add(layer)
+    for e in backend._msp.query("INSERT"):
+        if str(e.dxf.name) == name:
+            e.dxf.layer = layer
+
+
+@pytest.mark.asyncio
+async def test_opening_layer_door_block_keeps_a_panel(backend, workspace):
+    """A D36 (or similar) INSERT on the OPENING layer is still a door with a panel.
+
+    Only a block name or attribute that clearly says opening or passage
+    becomes a doorless opening.
+    """
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await backend.block_define("D36", [
+        {"type": "LINE", "x1": 0, "y1": 0, "x2": 3, "y2": 0},
+    ])
+    await backend.block_define("PASSAGE", [
+        {"type": "LINE", "x1": 0, "y1": 0, "x2": 3, "y2": 0},
+    ])
+    d36 = await backend.block_insert("D36", 5, 0)
+    assert d36.ok, d36.error
+    pas = await backend.block_insert("PASSAGE", 0, 6)
+    assert pas.ok, pas.error
+    _set_insert_layer(backend, "D36", "OPENING")
+    _set_insert_layer(backend, "PASSAGE", "OPENING")
+    r = await backend.to_3d(path="d36_block.gltf", formats=["gltf"])
+    assert r.ok, r.error
+    ir = _load_ir(r.payload["ir_path"])
+    blocks = [o for o in ir["openings"] if o["source"] == "block"]
+    door = next(o for o in blocks if o["name"] == "D36")
+    assert door["kind"] == "door"
+    door_parts = {p["kind"] for p in ir["parts"] if door["id"] in p["name"]}
+    assert "door_leaf" in door_parts
+    passage = next(o for o in blocks if o["name"] == "PASSAGE")
+    assert passage["kind"] == "opening"
+    passage_parts = {p["kind"] for p in ir["parts"] if passage["id"] in p["name"]}
+    assert "door_leaf" not in passage_parts
+    assert "lintel" in passage_parts
+
+
+async def _block_on_layer(backend, name, x, y, layer, attributes=None):
+    ents = [{"type": "LINE", "x1": 0, "y1": 0, "x2": 3, "y2": 0}]
+    for tag in attributes or {}:
+        ents.append({"type": "ATTDEF", "tag": tag, "x": 0, "y": 0})
+    await backend.block_define(name, ents)
+    ins = await backend.block_insert_with_attributes(name, x, y, attributes=attributes)
+    assert ins.ok, ins.error
+    _set_insert_layer(backend, name, layer)
+
+
+async def _block_openings(backend, path):
+    r = await backend.to_3d(path=path, formats=["gltf"])
+    assert r.ok, r.error
+    ir = _load_ir(r.payload["ir_path"])
+    return ir, [o for o in ir["openings"] if o["source"] == "block"]
+
+
+@pytest.mark.asyncio
+async def test_door36_block_on_opening_layer_is_a_door(backend, workspace):
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(backend, "DOOR36", 5, 0, "OPENING")
+    ir, blocks = await _block_openings(backend, "door36.gltf")
+    assert len(blocks) == 1
+    assert blocks[0]["kind"] == "door"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "door_leaf" in kinds
+
+
+@pytest.mark.asyncio
+async def test_block_name_wins_over_reference_attribute(backend, workspace):
+    """A WINDOW block with NOTE="SEE WINDOW SCHEDULE" is still a window."""
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(
+        backend, "WINDOW", 5, 12, "0", attributes={"NOTE": "SEE WINDOW SCHEDULE"},
+    )
+    _, blocks = await _block_openings(backend, "window_ref.gltf")
+    assert len(blocks) == 1
+    assert blocks[0]["kind"] == "window"
+
+
+@pytest.mark.asyncio
+async def test_passage_is_doorless_only_on_opening_layer(backend, workspace):
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(backend, "PASSAGE", 0, 6, "OPENING")
+    await _block_on_layer(backend, "PASSAGE2", 5, 0, "0", attributes={"NOTE": "PASSAGE"})
+    ir, blocks = await _block_openings(backend, "passage.gltf")
+    # Only the OPENING-layer block makes an opening; the layer-0 one is ignored.
+    assert len(blocks) == 1
+    assert blocks[0]["name"] == "PASSAGE"
+    assert blocks[0]["kind"] == "opening"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "door_leaf" not in kinds
+
+
+@pytest.mark.asyncio
+async def test_wall_layer_block_with_door_attribute_is_not_an_opening(backend, workspace):
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(backend, "TAG1", 5, 0, "WALL", attributes={"TYPE": "DOOR"})
+    # Same attribute off the wall layer still classifies the block.
+    await _block_on_layer(backend, "TAG2", 0, 6, "FIXTURE", attributes={"TYPE": "DOOR"})
+    _, blocks = await _block_openings(backend, "wall_guard.gltf")
+    assert [o["name"] for o in blocks] == ["TAG2"]
+    assert blocks[0]["kind"] == "door"
+
+
+@pytest.mark.asyncio
+async def test_window_layer_beats_rough_opening_note(backend, workspace):
+    """A block on A-WINDOW with a ROUGH OPENING note is still a window."""
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(
+        backend, "WIN1", 5, 12, "A-WINDOW", attributes={"NOTE": "ROUGH OPENING 3050"},
+    )
+    ir, blocks = await _block_openings(backend, "rough_opening.gltf")
+    assert len(blocks) == 1
+    assert blocks[0]["kind"] == "window"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "glass" in kinds
+
+
+@pytest.mark.asyncio
+async def test_door36_block_on_layer_zero_is_a_door(backend, workspace):
+    await backend.drawing_create("room")
+    await backend.create_rectangle(0, 0, 10, 12, "WALL")
+    await _block_on_layer(backend, "DOOR36", 5, 0, "0")
+    # A name that only ends in DOOR36 is not a door.
+    await _block_on_layer(backend, "OUTDOOR36", 0, 6, "0")
+    ir, blocks = await _block_openings(backend, "door36_layer0.gltf")
+    assert [o["name"] for o in blocks] == ["DOOR36"]
+    assert blocks[0]["kind"] == "door"
+    kinds = {p["kind"] for p in ir["parts"] if blocks[0]["id"] in p["name"]}
+    assert "door_leaf" in kinds
+
